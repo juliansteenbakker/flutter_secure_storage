@@ -293,7 +293,7 @@ class DpapiJsonFileMapStorage extends MapStorage {
     late final Uint8List encryptedText;
     try {
       encryptedText = await file.readAsBytes();
-    } on FileSystemException catch (e) {
+    } on PathNotFoundException catch (e) {
       // Another process has been deleted a file or parent directory
       // since previous File.exists() call.
       // We can ignore it.
