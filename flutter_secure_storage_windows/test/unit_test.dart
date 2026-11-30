@@ -1382,6 +1382,45 @@ void main() {
         }
       }),
     );
+
+    test(
+      'load - rethrows FileSystemException instead of treating it as empty',
+      () => withFfi(() async {
+        final file = await storageFile();
+        RandomAccessFile? locked;
+        try {
+          await file.create(recursive: true);
+          await file.writeAsBytes(
+            _dpApiEncrypt(utf8.encode('{"key":"value"}')),
+            flush: true,
+          );
+          // On Windows a locked file cannot be read through another handle,
+          // so readAsBytes() throws a FileSystemException that is not a
+          // PathNotFoundException. load() must not report it as empty,
+          // otherwise a following write() would erase every stored value.
+          locked = await file.open(mode: FileMode.append);
+          await locked.lock();
+
+          final storage = DpapiJsonFileMapStorage();
+          await expectLater(
+            storage.load({}),
+            throwsA(
+              isA<FileSystemException>().having(
+                (e) => e is PathNotFoundException,
+                'is PathNotFoundException',
+                isFalse,
+              ),
+            ),
+          );
+        } finally {
+          if (locked != null) {
+            await locked.unlock();
+            await locked.close();
+          }
+          if (file.existsSync()) await file.delete();
+        }
+      }),
+    );
   });
 }
 
