@@ -83,6 +83,7 @@ abstract class AppleOptions extends Options {
     this.authenticationUIBehavior,
     this.accessControlFlags = const [],
     this.useSecureEnclave = false,
+    this.migrateAccessibilityOnRead = false,
   });
 
   /// The default account name associated with the keychain items.
@@ -200,6 +201,21 @@ abstract class AppleOptions extends Options {
   ///   since keys are device-bound.
   final bool useSecureEnclave;
 
+  /// Whether `read` moves an item stored under a different [accessibility]
+  /// level to [accessibility], keeping its value.
+  ///
+  /// Use it after changing [accessibility], so existing items get the new
+  /// level without being written again.
+  ///
+  /// Good to know:
+  /// - The move happens on the first read that can access the item. Until
+  ///   then, reads the old level doesn't allow (e.g. `unlocked` while the
+  ///   device is locked) still fail.
+  /// - A write with the old [accessibility] moves the item back, so use the
+  ///   same options for every call.
+  /// - Not applied with [accessControlFlags] or [useSecureEnclave].
+  final bool migrateAccessibilityOnRead;
+
   @override
   Map<String, String> toMap() => <String, String>{
     'accountName': ?accountName,
@@ -224,5 +240,6 @@ abstract class AppleOptions extends Options {
           .toList()
           .toString(),
     'useSecureEnclave': '$useSecureEnclave',
+    'migrateAccessibilityOnRead': '$migrateAccessibilityOnRead',
   };
 }

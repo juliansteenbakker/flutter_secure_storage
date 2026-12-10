@@ -1,6 +1,7 @@
 import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_secure_storage_example/main.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -312,6 +313,206 @@ void main() {
       await storage.delete(key: key, iOptions: firstUnlockOptions);
     });
 
+    group('iOS: migrateAccessibilityOnRead', skip: !Platform.isIOS, () {
+      const storage = FlutterSecureStorage();
+      const key = 'it_migrate_accessibility_key';
+      const otherServiceOptions = IOSOptions(accountName: 'it_other_service');
+      const migratingOptions = IOSOptions(
+        accessibility: KeychainAccessibility.first_unlock,
+        migrateAccessibilityOnRead: true,
+      );
+
+      Future<void> deleteAll() async {
+        // A delete ignores the accessibility level, so this removes the key
+        // under any level.
+        await storage.delete(key: key);
+        await storage.delete(key: key, iOptions: otherServiceOptions);
+      }
+
+      setUp(deleteAll);
+      tearDown(deleteAll);
+
+      testWidgets('a read moves an item found under another level',
+          (tester) async {
+        await storage.write(key: key, value: 'value');
+        expect(await _accessibilityLevels(key), ['unlocked']);
+
+        final value = await storage.read(key: key, iOptions: migratingOptions);
+
+        expect(value, 'value');
+        expect(await _accessibilityLevels(key), ['first_unlock']);
+      });
+
+      testWidgets('a read without the option leaves the item where it is',
+          (tester) async {
+        await storage.write(key: key, value: 'value');
+
+        final value = await storage.read(
+          key: key,
+          iOptions: const IOSOptions(
+            accessibility: KeychainAccessibility.first_unlock,
+          ),
+        );
+
+        expect(value, 'value');
+        expect(await _accessibilityLevels(key), ['unlocked']);
+      });
+
+      testWidgets('a read moves only the item it read', (tester) async {
+        // The same key in another service, which the move must leave alone.
+        await storage.write(key: key, value: 'value');
+        await storage.write(
+          key: key,
+          value: 'other value',
+          iOptions: otherServiceOptions,
+        );
+
+        await storage.read(key: key, iOptions: migratingOptions);
+
+        expect(await _accessibilityLevels(key), ['first_unlock']);
+        expect(
+          await _accessibilityLevels(key, service: 'it_other_service'),
+          ['unlocked'],
+        );
+      });
+
+      testWidgets('a read of a missing key creates nothing', (tester) async {
+        final value = await storage.read(key: key, iOptions: migratingOptions);
+
+        expect(value, isNull);
+        expect(await _accessibilityLevels(key), isEmpty);
+      });
+
+      testWidgets('a read moves an item from every level to every other',
+          (tester) async {
+        // `passcode` is left out: the simulator has no passcode to add it.
+        const levels = [
+          KeychainAccessibility.unlocked,
+          KeychainAccessibility.unlocked_this_device,
+          KeychainAccessibility.first_unlock,
+          KeychainAccessibility.first_unlock_this_device,
+        ];
+        for (final from in levels) {
+          for (final to in levels.where((level) => level != from)) {
+            final reason = '${from.name} -> ${to.name}';
+            await storage.write(
+              key: key,
+              value: 'value',
+              iOptions: IOSOptions(accessibility: from),
+            );
+
+            final value = await storage.read(
+              key: key,
+              iOptions: IOSOptions(
+                  accessibility: to, migrateAccessibilityOnRead: true),
+            );
+
+            expect(value, 'value', reason: reason);
+            expect(await _accessibilityLevels(key), [to.name], reason: reason);
+            await deleteAll();
+          }
+        }
+      });
+
+      testWidgets('a moved item stays where it is and keeps working',
+          (tester) async {
+        await storage.write(key: key, value: 'value');
+        await storage.read(key: key, iOptions: migratingOptions);
+
+        // Read again, with the option and with the old level.
+        expect(
+          await storage.read(key: key, iOptions: migratingOptions),
+          'value',
+        );
+        expect(await storage.read(key: key), 'value');
+        expect(
+          await storage.containsKey(key: key, iOptions: migratingOptions),
+          isTrue,
+        );
+        expect(await _accessibilityLevels(key), ['first_unlock']);
+
+        // A write under the new level updates the item in place.
+        await storage.write(
+          key: key,
+          value: 'new value',
+          iOptions: migratingOptions,
+        );
+        expect(
+          await storage.read(key: key, iOptions: migratingOptions),
+          'new value',
+        );
+        expect(await _accessibilityLevels(key), ['first_unlock']);
+      });
+
+      testWidgets('a read moves a synchronizable item', (tester) async {
+        await storage.write(
+          key: key,
+          value: 'value',
+          iOptions: const IOSOptions(synchronizable: true),
+        );
+
+        final value = await storage.read(
+          key: key,
+          iOptions: const IOSOptions(
+            accessibility: KeychainAccessibility.first_unlock,
+            synchronizable: true,
+            migrateAccessibilityOnRead: true,
+          ),
+        );
+
+        expect(value, 'value');
+        expect(
+          await _accessibilityLevels(key, synchronizable: true),
+          ['first_unlock'],
+        );
+      });
+
+      testWidgets(
+          'a synchronizable item moved to a ThisDeviceOnly level ends up '
+          'where a write would put it', (tester) async {
+        const thisDeviceOptions = IOSOptions(
+          accessibility: KeychainAccessibility.first_unlock_this_device,
+          synchronizable: true,
+          migrateAccessibilityOnRead: true,
+        );
+
+        // Where a plain write puts it.
+        await storage.write(
+          key: key,
+          value: 'value',
+          iOptions: thisDeviceOptions,
+        );
+        final written = await _accessibilityLevels(key, synchronizable: true);
+        await deleteAll();
+
+        // Where a move puts it.
+        await storage.write(
+          key: key,
+          value: 'value',
+          iOptions: const IOSOptions(synchronizable: true),
+        );
+        final value = await storage.read(key: key, iOptions: thisDeviceOptions);
+
+        expect(value, 'value');
+        expect(written, ['first_unlock_this_device']);
+        expect(await _accessibilityLevels(key, synchronizable: true), written);
+      });
+
+      testWidgets('a read moves an item written before 0.3.0', (tester) async {
+        // The SecAccessControl envelope, found by the legacy fallback.
+        expect(await _writeLegacyItem(key, 'value', level: 'unlocked'), 0);
+
+        final value = await storage.read(key: key, iOptions: migratingOptions);
+
+        expect(value, 'value');
+        expect(await _accessibilityLevels(key), ['first_unlock']);
+        expect(
+          await storage.read(key: key, iOptions: migratingOptions),
+          'value',
+        );
+      });
+    });
+
     testWidgets(
         'iOS device: useSecureEnclave=true with non-prompting access control (applicationPassword) write/read/delete',
         skip: !(Platform.isIOS &&
@@ -593,6 +794,39 @@ void main() {
 }
 
 Duration duration = const Duration(milliseconds: 300);
+
+const _keychainTestChannel = MethodChannel(
+  'flutter_secure_storage_example/keychain_test',
+);
+
+/// The accessibility level of each item stored for [key] in [service], read
+/// through the example app's test channel as the plugin doesn't expose it.
+Future<List<String>> _accessibilityLevels(
+  String key, {
+  String service = AppleOptions.defaultAccountName,
+  bool synchronizable = false,
+}) async {
+  final levels = await _keychainTestChannel.invokeListMethod<String>(
+    'accessibilityLevels',
+    {'key': key, 'service': service, 'synchronizable': synchronizable},
+  );
+  return levels ?? [];
+}
+
+/// Writes [key] the way plugin versions prior to 0.3.0 did, under a
+/// SecAccessControl envelope at [level]. Returns the OSStatus.
+Future<int?> _writeLegacyItem(
+  String key,
+  String value, {
+  required String level,
+  String service = AppleOptions.defaultAccountName,
+}) =>
+    _keychainTestChannel.invokeMethod<int>('writeLegacyItem', {
+      'key': key,
+      'service': service,
+      'value': value,
+      'level': level,
+    });
 
 Future<HomePageObject> _setupHomePage(WidgetTester tester) async {
   await tester.pumpWidget(const MaterialApp(home: HomePage()));

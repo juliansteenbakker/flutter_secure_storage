@@ -71,6 +71,9 @@ struct KeychainQueryParameters {
 
     /// `useSecureEnclave` (iOS/macOS): Indicates whether the Secure Enclave for cryptographic key operations when available is used.
     var useSecureEnclave: Bool?
+
+    /// `migrateAccessibilityOnRead` (iOS/macOS): On read, moves an item found under another accessibility level to the requested one.
+    var migrateAccessibilityOnRead: Bool = false
 }
 
 /// Represents the response from a keychain operation.
@@ -201,6 +204,29 @@ class FlutterSecureStorage {
                 query[kSecAttrAccessible] = level
                 return query
             }
+    }
+
+    /// Moves the item for `params.key` to the requested accessibility level, keeping its value.
+    ///
+    /// This lets a new level take effect without a write, e.g. reads while locked after
+    /// switching to `first_unlock`.
+    ///
+    /// Best effort: if the move fails, e.g. while the device is locked, the item stays where it
+    /// was and the next read tries again.
+    private func moveToRequestedAccessibility(params: KeychainQueryParameters) {
+        guard let accessibilityLevel = params.accessibilityLevel else { return }
+
+        // The item at any level: account, service, access group and synchronizable identify it.
+        // SecItemUpdate takes a search query, without the keys that shape a result.
+        var itemParams = params
+        itemParams.accessibilityLevel = nil
+        itemParams.shouldReturnData = nil
+        itemParams.resultLimit = nil
+        itemParams.shouldReturnPersistentReference = nil
+        let query = baseQuery(from: itemParams)
+
+        let attributes: [CFString: Any] = [kSecAttrAccessible: parseAccessibleAttr(accessibilityLevel)]
+        _ = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
     }
 
     /// Constructs a keychain query dictionary from the given parameters.
@@ -572,6 +598,7 @@ class FlutterSecureStorage {
             let query = baseQuery(from: params)
             var ref: AnyObject?
             var status = SecItemCopyMatching(query as CFDictionary, &ref)
+            let foundUnderRequestedLevel = status == errSecSuccess
 
             // Fall back to the legacy SecAccessControl envelope for items written by older
             // plugin versions (see #1158).
@@ -586,6 +613,12 @@ class FlutterSecureStorage {
                     status = SecItemCopyMatching(otherQuery as CFDictionary, &ref)
                     if status != errSecItemNotFound { break }
                 }
+            }
+
+            // Found by a fallback, so under another level: move it when the caller opted in.
+            // Either fallback may find it, as the legacy query matches an item at any level.
+            if params.migrateAccessibilityOnRead && !foundUnderRequestedLevel && status == errSecSuccess {
+                moveToRequestedAccessibility(params: params)
             }
 
             if (status == errSecItemNotFound) {

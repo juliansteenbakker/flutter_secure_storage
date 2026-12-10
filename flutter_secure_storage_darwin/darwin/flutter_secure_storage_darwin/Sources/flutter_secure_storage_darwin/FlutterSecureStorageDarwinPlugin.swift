@@ -187,7 +187,8 @@ public class FlutterSecureStorageDarwinPlugin: NSObject, FlutterPlugin, FlutterS
             shouldReturnPersistentReference: (options["persistentReference"] as? String).flatMap { Bool($0) },
             authenticationUIBehavior: options["authenticationUIBehavior"] as? String,
             accessControlFlags: options["accessControlFlags"] as? String,
-            useSecureEnclave: (options["useSecureEnclave"] as? String).flatMap { Bool($0) }
+            useSecureEnclave: (options["useSecureEnclave"] as? String).flatMap { Bool($0) },
+            migrateAccessibilityOnRead: (options["migrateAccessibilityOnRead"] as? String).flatMap { Bool($0) } ?? false
         )
 
         // Reuse a single authentication context to avoid multiple prompts per call

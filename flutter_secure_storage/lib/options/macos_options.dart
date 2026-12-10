@@ -23,6 +23,7 @@ class MacOsOptions extends AppleOptions {
     super.accessControlFlags,
     this.usesDataProtectionKeychain = true,
     super.useSecureEnclave = false,
+    super.migrateAccessibilityOnRead = false,
   });
 
   /// `kSecUseDataProtectionKeychain` (macOS only): **Shared**.
