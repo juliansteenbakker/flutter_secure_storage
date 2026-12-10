@@ -819,6 +819,7 @@ void main() {
         'accessibility': 'unlocked',
         'synchronizable': 'false',
         'useSecureEnclave': 'false',
+        'migrateAccessibilityOnRead': 'false',
       });
     });
 
@@ -839,6 +840,7 @@ void main() {
         shouldReturnPersistentReference: true,
         authenticationUIBehavior: 'require_auth',
         accessControlFlags: [AccessControlFlag.biometryCurrentSet],
+        migrateAccessibilityOnRead: true,
       );
 
       expect(options.toMap(), {
@@ -860,6 +862,7 @@ void main() {
           AccessControlFlag.biometryCurrentSet.name,
         ].toString(),
         'useSecureEnclave': 'false',
+        'migrateAccessibilityOnRead': 'true',
       });
     });
 
@@ -884,6 +887,7 @@ void main() {
         'accessibility': 'unlocked',
         'synchronizable': 'false',
         'useSecureEnclave': 'false',
+        'migrateAccessibilityOnRead': 'false',
         'usesDataProtectionKeychain': 'true',
       });
     });
@@ -895,6 +899,7 @@ void main() {
         accessibility: KeychainAccessibility.first_unlock,
         synchronizable: true,
         usesDataProtectionKeychain: false,
+        migrateAccessibilityOnRead: true,
       );
 
       expect(options.toMap(), {
@@ -903,6 +908,7 @@ void main() {
         'accessibility': 'first_unlock',
         'synchronizable': 'true',
         'useSecureEnclave': 'false',
+        'migrateAccessibilityOnRead': 'true',
         'usesDataProtectionKeychain': 'false',
       });
     });
