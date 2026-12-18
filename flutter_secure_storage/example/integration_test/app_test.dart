@@ -312,6 +312,153 @@ void main() {
       await storage.delete(key: key, iOptions: firstUnlockOptions);
     });
 
+    group('iOS: write updates the stored item in place', skip: !Platform.isIOS,
+        () {
+      const storage = FlutterSecureStorage();
+      const key = 'it_write_in_place_key';
+      const synchronizableOptions = IOSOptions(synchronizable: true);
+
+      // A delete ignores the accessibility level and the item's label, and
+      // removes the key under both synchronizable states.
+      Future<void> deleteKey() => storage.delete(key: key);
+
+      setUp(deleteKey);
+      tearDown(deleteKey);
+
+      testWidgets('a write replaces the value of an existing item',
+          (tester) async {
+        await storage.write(key: key, value: 'first');
+        await storage.write(key: key, value: 'second');
+
+        expect(await storage.read(key: key), 'second');
+      });
+
+      testWidgets(
+          'a write under another accessibility level keeps one item, '
+          'in both directions', (tester) async {
+        const firstUnlockOptions = IOSOptions(
+          accessibility: KeychainAccessibility.first_unlock_this_device,
+        );
+
+        await storage.write(key: key, value: 'unlocked');
+        await storage.write(
+          key: key,
+          value: 'first_unlock',
+          iOptions: firstUnlockOptions,
+        );
+        expect(
+          await storage.read(key: key, iOptions: firstUnlockOptions),
+          'first_unlock',
+        );
+
+        await storage.write(key: key, value: 'unlocked again');
+        expect(await storage.read(key: key), 'unlocked again');
+      });
+
+      testWidgets(
+          'a write with another label, description or comment updates the '
+          'item instead of failing with errSecDuplicateItem', (tester) async {
+        // These attributes filter a keychain search, but they are not part of
+        // what makes an item unique, so a lookup with the new ones misses the
+        // item that an add then collides with.
+        const firstOptions = IOSOptions(
+          label: 'first label',
+          description: 'first description',
+          comment: 'first comment',
+        );
+        const secondOptions = IOSOptions(
+          label: 'second label',
+          description: 'second description',
+          comment: 'second comment',
+        );
+
+        await storage.write(key: key, value: 'first', iOptions: firstOptions);
+        await storage.write(key: key, value: 'second', iOptions: secondOptions);
+
+        expect(
+          await storage.read(key: key, iOptions: secondOptions),
+          'second',
+        );
+        // The item now carries the second set of attributes only.
+        expect(await storage.read(key: key, iOptions: firstOptions), isNull);
+      });
+
+      testWidgets('a write that adds or drops a label updates the item',
+          (tester) async {
+        const labelledOptions = IOSOptions(label: 'a label');
+
+        await storage.write(key: key, value: 'no label');
+        await storage.write(
+          key: key,
+          value: 'labelled',
+          iOptions: labelledOptions,
+        );
+        expect(
+          await storage.read(key: key, iOptions: labelledOptions),
+          'labelled',
+        );
+
+        // Without a label the query matches the item whatever its label is.
+        await storage.write(key: key, value: 'no label again');
+        expect(await storage.read(key: key), 'no label again');
+      });
+
+      testWidgets(
+          'a write under the other synchronizable state moves the item, '
+          'in both directions', (tester) async {
+        await storage.write(
+          key: key,
+          value: 'synchronizable',
+          iOptions: synchronizableOptions,
+        );
+        await storage.write(key: key, value: 'local');
+
+        expect(await storage.read(key: key), 'local');
+        // The synchronizable copy is gone. A read for it can still return the
+        // new item through the pre-0.3.0 lookup, which ignores synchronizable.
+        expect(
+          await storage.read(key: key, iOptions: synchronizableOptions),
+          isNot('synchronizable'),
+        );
+
+        await storage.write(
+          key: key,
+          value: 'synchronizable again',
+          iOptions: synchronizableOptions,
+        );
+
+        expect(
+          await storage.read(key: key, iOptions: synchronizableOptions),
+          'synchronizable again',
+        );
+        expect(await storage.read(key: key), isNull);
+      });
+
+      testWidgets('a write leaves the same key in another service alone',
+          (tester) async {
+        const otherServiceOptions = IOSOptions(
+          accountName: 'it_write_in_place_other_service',
+          accessibility: KeychainAccessibility.first_unlock,
+        );
+        await storage.delete(key: key, iOptions: otherServiceOptions);
+
+        await storage.write(
+          key: key,
+          value: 'other service',
+          iOptions: otherServiceOptions,
+        );
+        await storage.write(key: key, value: 'default service');
+
+        expect(await storage.read(key: key), 'default service');
+        expect(
+          await storage.read(key: key, iOptions: otherServiceOptions),
+          'other service',
+        );
+
+        await storage.delete(key: key, iOptions: otherServiceOptions);
+      });
+    });
+
     testWidgets(
         'iOS device: useSecureEnclave=true with non-prompting access control (applicationPassword) write/read/delete',
         skip: !(Platform.isIOS &&
