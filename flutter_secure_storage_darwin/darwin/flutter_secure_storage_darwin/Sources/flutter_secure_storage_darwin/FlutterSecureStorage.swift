@@ -676,26 +676,96 @@ class FlutterSecureStorage {
         }
     }
 
+    /// Keys that only shape a search result. `SecItemAdd` does not take them, and with no
+    /// matching item `SecItemUpdate` rejects them as `errSecParam` instead of reporting
+    /// `errSecItemNotFound`.
+    private static let searchOnlyKeys: [CFString] = [
+        kSecReturnData,
+        kSecReturnPersistentRef,
+        kSecMatchLimit,
+    ]
+
+    /// Attributes `baseQuery` sets that describe a stored item without identifying it. A
+    /// generic password is unique on account, service, access group and synchronizable, so two
+    /// queries that differ only in these attributes name the same item, even though each of
+    /// them filters a search.
+    private static let nonIdentifyingAttributeKeys: [CFString] = [
+        kSecAttrAccessible,
+        kSecAttrAccessControl,
+        kSecAttrLabel,
+        kSecAttrDescription,
+        kSecAttrComment,
+        kSecAttrIsInvisible,
+        kSecAttrIsNegative,
+    ]
+
+    /// Updates the item in place, and adds it only when the keychain reports it absent.
+    ///
+    /// The stored value is never deleted to be rewritten, and a keychain error is never read
+    /// as "the item is absent": a write that fails leaves the previous value in place. An
+    /// existence check before the write cannot give that guarantee, because a check that fails
+    /// for a transient reason looks the same as a missing item and leads to `SecItemAdd` on an
+    /// item that exists (`errSecDuplicateItem`).
+    private func upsert(
+        query: [CFString: Any],
+        valueData: Any,
+        removesSynchronizableCounterpart: Bool
+    ) -> FlutterSecureStorageResponse {
+        var itemQuery = query
+        for key in FlutterSecureStorage.searchOnlyKeys {
+            itemQuery.removeValue(forKey: key)
+        }
+
+        // The usual case: the item exists as the options describe it.
+        let updateStatus = SecItemUpdate(itemQuery as CFDictionary, [kSecValueData: valueData] as CFDictionary)
+        if updateStatus != errSecItemNotFound {
+            return FlutterSecureStorageResponse(status: updateStatus, value: nil)
+        }
+
+        var addQuery = itemQuery
+        addQuery[kSecValueData] = valueData
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecSuccess, removesSynchronizableCounterpart {
+            // `containsKey` and `delete` treat a key as one item whatever its synchronizable
+            // state. Now that the new value is stored, remove a copy left under the other
+            // state, so that changing `synchronizable` moves the item instead of keeping
+            // both. The copy has another primary key, so this cannot touch the item just
+            // added, and a failure here leaves the write itself successful.
+            var counterpartQuery = itemQuery
+            for key in FlutterSecureStorage.nonIdentifyingAttributeKeys {
+                counterpartQuery.removeValue(forKey: key)
+            }
+            let isSynchronizable = (itemQuery[kSecAttrSynchronizable] as? Bool) ?? false
+            counterpartQuery[kSecAttrSynchronizable] = !isSynchronizable
+            _ = SecItemDelete(counterpartQuery as CFDictionary)
+        }
+        if addStatus != errSecDuplicateItem {
+            return FlutterSecureStorageResponse(status: addStatus, value: nil)
+        }
+
+        // The item exists, but not as the options describe it: it was stored under another
+        // accessibility level, under the pre-0.3.0 access control envelope, or with another
+        // label, description or comment. Match on what identifies it, and bring the rest in
+        // line with the options along with the new value.
+        var identityQuery = itemQuery
+        var attributesToUpdate: [CFString: Any] = [kSecValueData: valueData]
+        for key in FlutterSecureStorage.nonIdentifyingAttributeKeys {
+            if let attribute = identityQuery.removeValue(forKey: key) {
+                attributesToUpdate[key] = attribute
+            }
+        }
+        let retryStatus = SecItemUpdate(identityQuery as CFDictionary, attributesToUpdate as CFDictionary)
+        return FlutterSecureStorageResponse(status: retryStatus, value: nil)
+    }
+
     /// Writes an item to the keychain. Updates if the key already exists.
     internal func write(params: KeychainQueryParameters, value: String) -> FlutterSecureStorageResponse {
         if !(params.useSecureEnclave ?? false) {
-            let keyExists = (containsKey(params: params).getOrElse(false))
-            var query = baseQuery(from: params)
-
-            if keyExists {
-                let update: [CFString: Any] = [kSecValueData: value.data(using: .utf8) as Any]
-                let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-
-                if status == errSecSuccess {
-                    return FlutterSecureStorageResponse(status: status, value: nil)
-                } else {
-                    _ = delete(params: params)
-                }
-            }
-
-            query[kSecValueData] = value.data(using: .utf8)
-            let status = SecItemAdd(query as CFDictionary, nil)
-            return FlutterSecureStorageResponse(status: status, value: nil)
+            return upsert(
+                query: baseQuery(from: params),
+                valueData: value.data(using: .utf8) as Any,
+                removesSynchronizableCounterpart: !skipSynchronizableQueries(params)
+            )
         }
 
         // Secure Enclave-backed: encrypt with per-item AES key wrapped by enclave key
