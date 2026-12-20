@@ -222,19 +222,14 @@ public:
       if (err) {
         throw LibsecretError("secret_password_lookupv_sync", err);
       }
-      if(result != NULL && strcmp(result, "") != 0){
-        value = nlohmann::json::parse(result);
+      // An existing item, including "{}" after deletion, supersedes legacy data.
+      if (result != nullptr) {
+        return result[0] == '\0' ? value : nlohmann::json::parse(result);
       }
-    }
-    // warmupKeyring() returning false (no default collection, nothing
-    // matching this schema) looks just like a fresh profile, so check for
-    // legacy data below in that case too, not just on an empty lookup.
-
-    // Nothing under this schema yet: check for data left behind under an
-    // older, incorrect schema value and bring it forward. Once anything has
-    // been written under the current schema this is skipped for good.
-    if (value.empty()) {
-      migrateLegacySchemaData(value);
+      // The portal file backend has no Secret Service to search.
+      if (!shouldSkipKeyringWarmup()) {
+        migrateLegacySchemaData(value);
+      }
     }
 
     return value;
@@ -249,15 +244,14 @@ private:
   // see secret_service_search_sync) and pulls forward any match whose
   // xdg:schema isn't already the current one.
   //
-  // Best-effort only: every failure path here just returns without
-  // migrating rather than throwing, so a problem reaching legacy data never
-  // breaks the read that triggered this.
+  // Fail before a fresh write can hide legacy data. For duplicate keys,
+  // the first legacy item in search order wins.
   void migrateLegacySchemaData(nlohmann::json &current) {
     g_autoptr(GError) err = nullptr;
     SecretService *service =
         secret_service_get_sync(SECRET_SERVICE_OPEN_SESSION, nullptr, &err);
     if (!service) {
-      return;
+      throw LibsecretError("secret_service_get_sync", err);
     }
 
     GList *items = secret_service_search_sync(
@@ -267,7 +261,7 @@ private:
         nullptr, &err);
     g_object_unref(service);
     if (err) {
-      return;
+      throw LibsecretError("secret_service_search_sync", err);
     }
 
     bool changed = false;
@@ -280,12 +274,14 @@ private:
           : static_cast<const char *>(
                 g_hash_table_lookup(item_attributes, "xdg:schema"));
       if (item_schema != nullptr && strcmp(item_schema, the_schema.name) == 0) {
-        continue;  // already under the current schema
+        g_list_free_full(items, g_object_unref);
+        throw LibsecretError("KeyringLocked", "Current item unavailable");
       }
 
       SecretValue *secret_value = secret_item_get_secret(item);
       if (secret_value == nullptr) {
-        continue;  // locked, or the search above couldn't load it
+        g_list_free_full(items, g_object_unref);
+        throw LibsecretError("KeyringLocked", "Legacy item unavailable");
       }
       const gchar *raw = secret_value_get_text(secret_value);
       if (raw != nullptr && raw[0] != '\0') {
@@ -311,8 +307,8 @@ private:
 
     // Legacy items are left in place: this only copies data forward, it
     // never deletes, so a partial or repeated migration can't lose data.
-    if (changed) {
-      storeToKeyring(current);
+    if (changed && !storeToKeyring(current)) {
+      throw LibsecretError("StorageError", "Failed to store migrated data");
     }
   }
 
@@ -347,8 +343,10 @@ private:
       const bool missingDefaultCollection = err == nullptr;
       if (missingDefaultCollection) {
         g_autoptr(GError) searchError = nullptr;
+        // Legacy items also prevent a successful no-op deleteAll: they
+        // would become readable again when the default alias returns.
         GList *matchingItems = secret_service_search_sync(
-            service, &the_schema, m_attributes.getGHashTable(),
+            service, /*schema=*/nullptr, m_attributes.getGHashTable(),
             SECRET_SEARCH_NONE, nullptr, &searchError);
         const bool hasMatchingItems = matchingItems != nullptr;
         if (matchingItems) {
