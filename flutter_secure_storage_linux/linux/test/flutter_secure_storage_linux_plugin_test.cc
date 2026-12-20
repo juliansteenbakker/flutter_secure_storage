@@ -247,20 +247,25 @@ TEST(SecretStorageSchemaNameTest, SchemaNameTracksLabelAfterRelabel) {
 class SchemaMigrationTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    // Start with no current item. deleteKeyring() would create one holding "{}".
+    g_autofree gchar *id = g_uuid_string_random();
+    account_ = std::string("fss_migration_test.") + id;
     legacy_ = std::make_unique<SecretStorage>("fss_migration_test.legacy_schema");
-    legacy_->addAttribute("account", "fss_migration_test.secureStorage");
-    legacy_->deleteKeyring();
+    legacy_->addAttribute("account", account_.c_str());
 
     current_ = std::make_unique<SecretStorage>("fss_migration_test.current_schema");
-    current_->addAttribute("account", "fss_migration_test.secureStorage");
-    current_->deleteKeyring();
+    current_->addAttribute("account", account_.c_str());
   }
 
   void TearDown() override {
-    legacy_->deleteKeyring();
-    current_->deleteKeyring();
+    FHashTable attributes;
+    attributes.insert("account", account_.c_str());
+    g_autoptr(GError) err = nullptr;
+    secret_password_clearv_sync(nullptr, attributes.getGHashTable(), nullptr, &err);
+    EXPECT_EQ(err, nullptr);
   }
 
+  std::string account_;
   std::unique_ptr<SecretStorage> legacy_;
   std::unique_ptr<SecretStorage> current_;
 };
@@ -274,12 +279,32 @@ TEST_F(SchemaMigrationTest, LegacyDataUnderDifferentSchemaIsPulledForward) {
   EXPECT_EQ(legacy_->getItem("legacy_key"), "legacy_value");
 }
 
+TEST_F(SchemaMigrationTest, DeleteAllDoesNotRestoreLegacyData) {
+  ASSERT_TRUE(legacy_->addItem("key", "value"));
+  ASSERT_EQ(current_->getItem("key"), "value");
+  ASSERT_TRUE(current_->deleteKeyring());
+  EXPECT_TRUE(current_->readFromKeyring().empty());
+  EXPECT_EQ(legacy_->getItem("key"), "value");
+}
+
+TEST_F(SchemaMigrationTest, DeletingLastKeyDoesNotRestoreLegacyData) {
+  ASSERT_TRUE(legacy_->addItem("key", "value"));
+  current_->deleteItem("key");
+  EXPECT_TRUE(current_->readFromKeyring().empty());
+  EXPECT_EQ(legacy_->getItem("key"), "value");
+}
+
+TEST_F(SchemaMigrationTest, DeleteAllBeforeFirstReadSuppressesMigration) {
+  ASSERT_TRUE(legacy_->addItem("key", "value"));
+  ASSERT_TRUE(current_->deleteKeyring());
+  EXPECT_TRUE(current_->readFromKeyring().empty());
+}
+
 TEST_F(SchemaMigrationTest, SkipsMigrationOnceCurrentSchemaHasAnyData) {
   ASSERT_TRUE(current_->addItem("unrelated", "value"));
   ASSERT_TRUE(legacy_->addItem("legacy_only_key", "legacy_value"));
 
-  // Migration only runs while the current schema is still completely empty;
-  // once it holds anything, later legacy writes must not appear in it.
+  // Later legacy writes must not appear under an existing current schema.
   EXPECT_EQ(current_->getItem("legacy_only_key"), "");
 }
 
