@@ -1586,7 +1586,8 @@ public class FlutterSecureStorage {
                         decryptedCache.put(originalKey, plainValue);
                         encryptedCount++;
                     } catch (Exception decryptError) {
-                        Log.e(TAG, "Failed to decrypt _BACKUP key (skipping): " + key, decryptError);
+                        Log.e(TAG, "Failed to decrypt _BACKUP key: " + key, decryptError);
+                        throw new Exception("Failed to decrypt _BACKUP key: " + key, decryptError);
                     }
                 }
             }
