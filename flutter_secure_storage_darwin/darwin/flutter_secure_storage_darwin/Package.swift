@@ -12,11 +12,15 @@ let package = Package(
     products: [
         .library(name: "flutter-secure-storage-darwin", targets: ["flutter_secure_storage_darwin"])
     ],
-    dependencies: [],
+    dependencies: [
+        .package(name: "FlutterFramework", path: "../FlutterFramework")
+    ],
     targets: [
         .target(
             name: "flutter_secure_storage_darwin",
-            dependencies: [],
+            dependencies: [
+                .product(name: "FlutterFramework", package: "FlutterFramework")
+            ],
             resources: [
                 .process("Resources"),
             ]
