@@ -8,6 +8,7 @@ import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.os.Build;
 import android.os.CancellationSignal;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.util.Base64;
 import android.util.Log;
 
@@ -22,6 +23,7 @@ import com.it_nomads.fluttersecurestorage.ciphers.StorageCipherFactory;
 
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.security.InvalidKeyException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -29,11 +31,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 
+import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
+import javax.crypto.IllegalBlockSizeException;
 
 public class FlutterSecureStorage {
     private static final String TAG = "FlutterSecureStorage";
     private static final Charset charset = StandardCharsets.UTF_8;
+    /** Two instances, for example in two Flutter engines, must not replace each other's keys halfway. */
+    private static final Object MIGRATION_LOCK = new Object();
 
     private FlutterSecureStorageConfig config;
     @NonNull
@@ -355,7 +361,9 @@ public class FlutterSecureStorage {
 
     private void initializeStorageCipher(NamespacedConfigSource configSource, SecurePreferencesCallback<Void> callback) {
         try {
-            storageCipherFactory = new StorageCipherFactory(configSource, config.getPrefOptionKeyCipherAlgorithm(), config.getPrefOptionStorageCipherAlgorithm(), config);
+            synchronized (MIGRATION_LOCK) {
+                storageCipherFactory = new StorageCipherFactory(configSource, config.getPrefOptionKeyCipherAlgorithm(), config.getPrefOptionStorageCipherAlgorithm(), config);
+            }
 
             if (storageCipherFactory.requiresReEncryption()) {
                 Log.w(TAG, "Algorithm changed detected.");
@@ -488,6 +496,21 @@ public class FlutterSecureStorage {
      */
     private Map<String, String> decryptAllWithSavedCipher(SharedPreferences dataSource,
                                                           StorageCipher savedStorageCipher) throws Exception {
+        return decryptAll(dataSource, savedStorageCipher, null, false);
+    }
+
+    /**
+     * Decrypts all encrypted data with the saved cipher or, where that fails, the current one.
+     *
+     * @param currentStorageCipher Used for values that an interrupted migration has already
+     *                             re-encrypted. Either cipher is null if its key is lost
+     * @param hasBackup            Whether _BACKUP entries are copies, which are only used if the
+     *                             original can't be decrypted
+     */
+    private Map<String, String> decryptAll(SharedPreferences dataSource,
+                                           StorageCipher savedStorageCipher,
+                                           StorageCipher currentStorageCipher,
+                                           boolean hasBackup) throws Exception {
         Map<String, String> decryptedCache = new HashMap<>();
         int count = 0;
 
@@ -495,24 +518,55 @@ public class FlutterSecureStorage {
             String key = entry.getKey();
             Object value = entry.getValue();
 
+            if (hasBackup && key.endsWith("_BACKUP")) {
+                continue;
+            }
+
             if (value instanceof String && key.contains(config.getSharedPreferencesKeyPrefix())) {
                 try {
                     // Decode and decrypt with old cipher
-                    byte[] encryptedData = Base64.decode((String) value, 0);
-                    byte[] decryptedData = savedStorageCipher.decrypt(encryptedData);
+                    byte[] decryptedData;
+                    try {
+                        decryptedData = decryptWithEither((String) value, savedStorageCipher, currentStorageCipher);
+                    } catch (Exception e) {
+                        String copy = hasBackup ? dataSource.getString(key + "_BACKUP", null) : null;
+                        if (copy == null) {
+                            throw e;
+                        }
+                        decryptedData = decryptWithEither(copy, savedStorageCipher, currentStorageCipher);
+                    }
                     String plainValue = new String(decryptedData, charset);
 
                     decryptedCache.put(key, plainValue);
                     count++;
                 } catch (Exception e) {
                     Log.e(TAG, "Failed to decrypt key: " + key, e);
-                    throw new Exception("Failed to decrypt existing data with saved cipher for key: " + key, e);
+                    throw new UnreadableDataException("Failed to decrypt existing data with saved cipher for key: " + key, e);
                 }
             }
         }
 
         Log.d(TAG, "Successfully decrypted " + count + " items with saved cipher");
         return decryptedCache;
+    }
+
+    private static byte[] decryptWithEither(String value, StorageCipher first, StorageCipher second) throws Exception {
+        byte[] data = Base64.decode(value, 0);
+        Exception error = null;
+        for (StorageCipher cipher : new StorageCipher[]{first, second}) {
+            if (cipher != null) {
+                try {
+                    return cipher.decrypt(data);
+                } catch (Exception e) {
+                    if (error == null) {
+                        error = e;
+                    } else {
+                        error.addSuppressed(e);
+                    }
+                }
+            }
+        }
+        throw error != null ? error : new Exception("No key is left");
     }
 
     /**
@@ -525,6 +579,7 @@ public class FlutterSecureStorage {
     private void encryptAllWithCurrentCipher(Map<String, String> cache, SharedPreferences dataTarget,
                                             StorageCipher currentStorageCipher) throws Exception {
         SharedPreferences.Editor editor = dataTarget.edit();
+        SharedPreferences.Editor undo = dataTarget.edit();
         int count = 0;
 
         for (Map.Entry<String, String> entry : cache.entrySet()) {
@@ -532,6 +587,7 @@ public class FlutterSecureStorage {
                 byte[] encryptedData = currentStorageCipher.encrypt(entry.getValue().getBytes(charset));
                 String encodedValue = Base64.encodeToString(encryptedData, 0);
                 editor.putString(entry.getKey(), encodedValue);
+                undo.putString(entry.getKey(), dataTarget.getString(entry.getKey(), null));
                 count++;
             } catch (Exception e) {
                 Log.e(TAG, "Failed to encrypt key: " + entry.getKey(), e);
@@ -544,6 +600,8 @@ public class FlutterSecureStorage {
         // immediately after migration (e.g., on slow eMMC storage devices).
         boolean success = editor.commit();
         if (!success) {
+            // A failed commit() still changes the values in memory.
+            undo.apply();
             throw new Exception("Failed to commit encrypted data to disk - storage may be full or unavailable");
         }
         Log.d(TAG, "Successfully encrypted and committed " + count + " items with current cipher to disk");
@@ -709,29 +767,16 @@ public class FlutterSecureStorage {
         Log.i(TAG, "Migration direction: FROM biometric=" + fromBiometric + ", TO biometric=" + toBiometric);
 
         try {
-            // Route to backup-protected biometric migrations if flag is enabled
-            boolean useBackup = config.shouldMigrateWithBackup();
-            if (useBackup) {
-                Log.i(TAG, "Using biometric migration WITH BACKUP protection");
-            }
-
             if (fromBiometric && !toBiometric) {
                 Log.i(TAG, "You will be prompted to authenticate with your OLD biometric settings to decrypt existing data.");
-                if (useBackup) {
-                    migrateFromBiometricToNonBiometricWithBackup(configSource, dataSource, callback);
-                } else {
-                    migrateFromBiometricToNonBiometric(configSource, dataSource, callback);
-                }
+                migrateFromBiometricToNonBiometric(configSource, dataSource, callback);
             } else if (!fromBiometric && toBiometric) {
                 Log.i(TAG, "You will be prompted to authenticate with your NEW biometric settings to encrypt data.");
-                if (useBackup) {
-                    migrateFromNonBiometricToBiometricWithBackup(configSource, dataSource, callback);
-                } else {
-                    migrateFromNonBiometricToBiometric(configSource, dataSource, callback);
-                }
+                migrateFromNonBiometricToBiometric(configSource, dataSource, callback);
             } else {
                 Log.i(TAG, "You will be prompted to authenticate twice (once for decrypt, once for encrypt).");
-                if (useBackup) {
+                if (config.shouldMigrateWithBackup()) {
+                    Log.i(TAG, "Using biometric migration WITH BACKUP protection");
                     migrateBiometricToBiometricWithBackup(configSource, dataSource, callback);
                 } else {
                     migrateBiometricToBiometric(configSource, dataSource, callback);
@@ -744,63 +789,192 @@ public class FlutterSecureStorage {
     }
 
     /**
+     * A stored value couldn't be decrypted with the saved key or the current one. Only then does
+     * resetOnError delete the data when a migration to or from biometrics fails.
+     */
+    private static class UnreadableDataException extends Exception {
+        UnreadableDataException(String message, Exception cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
+     * Whether the error means that a key is lost. A dismissed prompt, a locked device or a full
+     * disk doesn't. For a biometric key that can't even be loaded, see
+     * {@link StorageCipherFactory#isSavedBiometricKeyLost}.
+     */
+    private static boolean isKeyLost(Exception e, boolean biometric) {
+        if (e instanceof BadPaddingException || e instanceof KeyPermanentlyInvalidatedException) {
+            return true;
+        }
+        // initializeStorageCipher() treats these errors as a wrong key. A biometric key also
+        // gives them when the user hasn't authenticated the way it requires.
+        return !biometric && (e instanceof InvalidKeyException || e instanceof IllegalBlockSizeException);
+    }
+
+    /**
+     * Authenticates for a migration. Until this succeeds, callers must not change a value, an
+     * algorithm marker, or a key that a value uses.
+     */
+    private void authenticateForMigration(Cipher cipher, SecurePreferencesCallback<BiometricPrompt.AuthenticationResult> callback) throws Exception {
+        if (!config.getEnforceBiometrics() && !isDeviceSecure()) {
+            // Same rule as in initializeStorageCipher(): there is nothing to authenticate with.
+            callback.onSuccess(null);
+            return;
+        }
+        authenticateUser(cipher, callback);
+    }
+
+    /** @param biometricCipher The authenticated cipher, or null for an RSA key */
+    private StorageCipher openCipherForMigration(boolean saved, Cipher biometricCipher) throws Exception {
+        try {
+            return saved ? storageCipherFactory.getSavedStorageCipher(context, biometricCipher)
+                    : storageCipherFactory.getCurrentStorageCipher(context, biometricCipher);
+        } catch (Exception e) {
+            if (biometricCipher != null || !isKeyLost(e, false)) {
+                throw e;
+            }
+            // Android reports some temporary errors of an RSA key like a wrong key.
+            Log.w(TAG, "Failed to open the RSA key, trying again", e);
+            return saved ? storageCipherFactory.getSavedStorageCipher(context, null)
+                    : storageCipherFactory.getCurrentStorageCipher(context, null);
+        }
+    }
+
+    /** Opens the OLD cipher, or returns null if its key is lost. */
+    private StorageCipher openSavedCipherForMigration(Cipher biometricCipher) throws Exception {
+        try {
+            return openCipherForMigration(true, biometricCipher);
+        } catch (Exception e) {
+            if (!isKeyLost(e, biometricCipher != null)) {
+                throw e;
+            }
+            Log.w(TAG, "The saved key is lost", e);
+            return null;
+        }
+    }
+
+    /** Opens the NEW cipher. A key left over from an earlier migration is replaced if it doesn't work. */
+    private StorageCipher openCurrentCipherForMigration(Cipher biometricCipher, NamespacedConfigSource configSource,
+                                                        SharedPreferences dataSource, StorageCipher savedCipher) throws Exception {
+        try {
+            return openCipherForMigration(false, biometricCipher);
+        } catch (Exception e) {
+            if (!isKeyLost(e, biometricCipher != null)) {
+                throw e;
+            }
+            // Fails if a value with this prefix can't be read without this key.
+            decryptAllForMigration(configSource, dataSource, savedCipher, null);
+            storageCipherFactory.deleteCurrentKeyAndAppKey(context);
+            if (biometricCipher != null) {
+                // The new key needs a prompt of its own, which the next call shows.
+                throw e;
+            }
+            return storageCipherFactory.getCurrentStorageCipher(context, null);
+        }
+    }
+
+    /**
+     * Decrypts all values. With migrateWithBackup, a backup left over from an interrupted migration
+     * is used for values whose original is missing or can't be decrypted. Otherwise the original
+     * counts, because it can be newer than its copy.
+     */
+    private Map<String, String> decryptAllForMigration(NamespacedConfigSource configSource, SharedPreferences dataSource,
+                                                       StorageCipher savedCipher, StorageCipher currentCipher) throws Exception {
+        boolean hasBackup = hasLeftoverBackup(configSource);
+        Map<String, String> values = decryptAll(dataSource, savedCipher, currentCipher, hasBackup);
+        if (hasBackup && savedCipher != null) {
+            decryptAllWithSavedCipherFromBackup(dataSource, null, savedCipher).forEach(values::putIfAbsent);
+        }
+        return values;
+    }
+
+    private boolean hasLeftoverBackup(NamespacedConfigSource configSource) {
+        return config.shouldMigrateWithBackup() && MigrationBackup.getBackupStatus(configSource, config) != null;
+    }
+
+    /**
+     * The part of a migration to or from biometrics that follows the authentication. It saves the
+     * values in one commit, then the algorithm markers. With a storageNamespace it deletes the OLD
+     * key last. If the app is killed in between and starts with the same options again, the next
+     * migration finds values that already use the current cipher and keeps them. No value is
+     * removed before its replacement is saved, so migrateWithBackup doesn't create a backup here.
+     * <p>
+     * Callers must hold MIGRATION_LOCK.
+     *
+     * @param factory         The factory that the migration was started with
+     * @param biometricCipher The authenticated cipher of the biometric key, or null if that is the
+     *                        OLD key and it is lost
+     */
+    private void completeBiometricMigration(NamespacedConfigSource configSource, SharedPreferences dataSource,
+                                            StorageCipherFactory factory, Cipher biometricCipher) throws Exception {
+        if (factory != storageCipherFactory || (biometricCipher != null && !factory.isUpToDate(context, biometricCipher))) {
+            throw new Exception("Another call has started since the authentication began");
+        }
+
+        boolean fromBiometric = isBiometricAlgorithm(factory.getSavedKeyAlgorithm());
+        StorageCipher savedCipher = fromBiometric && biometricCipher == null ? null
+                : openSavedCipherForMigration(fromBiometric ? biometricCipher : null);
+        StorageCipher currentCipher = openCurrentCipherForMigration(fromBiometric ? null : biometricCipher, configSource, dataSource, savedCipher);
+
+        encryptAllWithCurrentCipher(decryptAllForMigration(configSource, dataSource, savedCipher, currentCipher), dataSource, currentCipher);
+        if (hasLeftoverBackup(configSource)) {
+            MigrationBackup.deleteBackup(dataSource, context.getSharedPreferences(config.getEffectiveKeyStoragePrefsName(), Context.MODE_PRIVATE),
+                    configSource, config, config.getSharedPreferencesKeyPrefix());
+        }
+
+        updateAlgorithmMarkers(configSource);
+
+        if (canSafelyDeleteOldKey()) {
+            try {
+                factory.deleteSavedKeyAndAppKey(context);
+                Log.d(TAG, "Old key deleted from KeyStore");
+            } catch (Exception deleteError) {
+                Log.w(TAG, "Failed to delete old key from KeyStore (may not exist)", deleteError);
+            }
+        }
+
+        storageCipher = currentCipher;
+    }
+
+    /**
      * Migrates FROM biometric → TO non-biometric.
      * Requires authentication with OLD biometric cipher to decrypt.
      */
     private void migrateFromBiometricToNonBiometric(NamespacedConfigSource configSource, SharedPreferences dataSource,
                                                     SecurePreferencesCallback<Void> callback) {
         try {
-            // Step 1: Get OLD biometric cipher (requires authentication)
-            Log.d(TAG, "Step 1/6: Getting saved biometric cipher...");
-            KeyCipher savedKeyCipher = storageCipherFactory.getSavedKeyCipher(context);
-            Cipher oldKeyCipher = savedKeyCipher.getCipher(context);
-
-            if (oldKeyCipher == null) {
-                throw new Exception("Failed to get saved biometric cipher");
+            Log.d(TAG, "Getting saved biometric cipher...");
+            StorageCipherFactory factory = storageCipherFactory;
+            Cipher oldKeyCipher = null;
+            synchronized (MIGRATION_LOCK) {
+                try {
+                    if (!factory.isSavedBiometricKeyLost(context)) {
+                        oldKeyCipher = factory.getSavedKeyCipher(context).getCipher(context);
+                    }
+                } catch (KeyPermanentlyInvalidatedException e) {
+                    Log.w(TAG, "The saved biometric key has been invalidated", e);
+                }
+                if (oldKeyCipher == null) {
+                    // There is no key to authenticate for. An interrupted migration may have
+                    // re-encrypted the values already. If not, nothing can decrypt them any more.
+                    completeBiometricMigration(configSource, dataSource, factory, null);
+                }
             }
+            if (oldKeyCipher == null) {
+                callback.onSuccess(null);
+                return;
+            }
+            Cipher authenticatedCipher = oldKeyCipher;
 
             Log.i(TAG, "Authenticating with OLD biometric cipher to decrypt data...");
-
-            // Authenticate with OLD cipher
-            authenticateUser(oldKeyCipher, new SecurePreferencesCallback<>() {
+            authenticateForMigration(oldKeyCipher, new SecurePreferencesCallback<>() {
                 @Override
                 public void onSuccess(BiometricPrompt.AuthenticationResult unused) {
                     try {
-                        // Step 2: Decrypt with OLD biometric cipher
-                        Log.d(TAG, "Step 2/6: Decrypting all data with saved biometric cipher...");
-                        StorageCipher savedCipher = storageCipherFactory.getSavedStorageCipher(context, oldKeyCipher);
-                        Map<String, String> decryptedCache = decryptAllWithSavedCipher(dataSource, savedCipher);
-
-                        // Step 3: Delete OLD biometric AES key from Android KeyStore
-                        // Critical: Must delete before creating new RSA key to avoid key type collision
-                        Log.d(TAG, "Step 3/6: Deleting old biometric AES key from Android KeyStore...");
-                        if (storageCipherFactory.changedKeyAlgorithm() && canSafelyDeleteOldKey()) {
-                            try {
-                                KeyCipher savedKeyCipher = storageCipherFactory.getSavedKeyCipher(context);
-                                savedKeyCipher.deleteKey();
-
-                                savedCipher.deleteKey(context);
-                                Log.d(TAG, "Old key deleted from KeyStore");
-                            } catch (Exception deleteError) {
-                                Log.w(TAG, "Failed to delete old key from KeyStore (may not exist)", deleteError);
-                            }
+                        synchronized (MIGRATION_LOCK) {
+                            completeBiometricMigration(configSource, dataSource, factory, authenticatedCipher);
                         }
-
-                        // Step 4: Update algorithm markers to current
-                        Log.d(TAG, "Step 4/6: Updating algorithm markers to current...");
-                        updateAlgorithmMarkers(configSource);
-
-                        // Step 5: Get NEW non-biometric cipher (no auth)
-                        // Will create fresh RSA key in KeyStore
-                        Log.d(TAG, "Step 5/6: Initializing current non-biometric cipher...");
-                        StorageCipher currentCipher = storageCipherFactory.getCurrentStorageCipher(context, null);
-
-                        // Step 6: Encrypt all data with NEW cipher
-                        Log.d(TAG, "Step 6/6: Encrypting all data with current cipher...");
-                        encryptAllWithCurrentCipher(decryptedCache, dataSource, currentCipher);
-
-                        storageCipher = currentCipher;
-
                         Log.i(TAG, "Biometric→Non-biometric migration completed! Data no longer requires biometric authentication.");
                         callback.onSuccess(null);
                     } catch (Exception e) {
@@ -812,7 +986,7 @@ public class FlutterSecureStorage {
                 @Override
                 public void onError(Exception e) {
                     Log.e(TAG, "Biometric authentication failed for migration", e);
-                    callback.onError(new Exception("Migration cancelled: Biometric authentication failed", e));
+                    callback.onError(e);
                 }
             });
         } catch (Exception e) {
@@ -828,58 +1002,22 @@ public class FlutterSecureStorage {
     private void migrateFromNonBiometricToBiometric(NamespacedConfigSource configSource, SharedPreferences dataSource,
                                                     SecurePreferencesCallback<Void> callback) {
         try {
-            // Step 1: Decrypt with OLD non-biometric cipher (no auth)
-            Log.d(TAG, "Step 1/6: Decrypting all data with saved non-biometric cipher...");
-            StorageCipher savedCipher = storageCipherFactory.getSavedStorageCipher(context, null);
-            Map<String, String> decryptedCache = decryptAllWithSavedCipher(dataSource, savedCipher);
-
-            // Step 2: Delete OLD RSA key from Android KeyStore
-            // Critical: Must delete before creating new biometric AES key to avoid key type collision
-            Log.d(TAG, "Step 2/6: Deleting old RSA key from Android KeyStore...");
-            if (storageCipherFactory.changedKeyAlgorithm() && canSafelyDeleteOldKey()) {
-                try {
-                    KeyCipher savedKeyCipher = storageCipherFactory.getSavedKeyCipher(context);
-                    savedKeyCipher.deleteKey();
-
-                    savedCipher.deleteKey(context);
-                    Log.d(TAG, "Old key deleted from KeyStore");
-                } catch (Exception deleteError) {
-                    Log.w(TAG, "Failed to delete old key from KeyStore (may not exist)", deleteError);
-                }
-            }
-
-            // Step 3: Update algorithm markers to current
-            Log.d(TAG, "Step 3/6: Updating algorithm markers to current...");
-            updateAlgorithmMarkers(configSource);
-            
-            // Step 4: Get NEW biometric cipher (requires authentication)
-            // Will create fresh biometric AES key in KeyStore
-            Log.d(TAG, "Step 4/6: Getting current biometric cipher...");
-            KeyCipher currentKeyCipher = storageCipherFactory.getCurrentKeyCipher(context);
-            Cipher newCipher = currentKeyCipher.getCipher(context);
-
-            if (newCipher == null) {
-                throw new Exception("Failed to get current biometric cipher");
+            // Reuses a working biometric AES key if it protects an app key, otherwise creates one in KeyStore
+            Log.d(TAG, "Getting current biometric cipher...");
+            StorageCipherFactory factory = storageCipherFactory;
+            Cipher newCipher;
+            synchronized (MIGRATION_LOCK) {
+                newCipher = factory.getCurrentCipherForMigration(context);
             }
 
             Log.i(TAG, "Authenticating with NEW biometric cipher to encrypt data...");
-
-            // Authenticate with NEW cipher
-            final Map<String, String> cachedData = decryptedCache; // Make final for lambda
-            authenticateUser(newCipher, new SecurePreferencesCallback<>() {
+            authenticateForMigration(newCipher, new SecurePreferencesCallback<>() {
                 @Override
                 public void onSuccess(BiometricPrompt.AuthenticationResult unused) {
                     try {
-                        // Step 5: Initialize current biometric cipher
-                        Log.d(TAG, "Step 5/6: Initializing current biometric cipher...");
-                        StorageCipher currentCipher = storageCipherFactory.getCurrentStorageCipher(context, newCipher);
-
-                        // Step 6: Encrypt all data with NEW biometric cipher
-                        Log.d(TAG, "Step 6/6: Encrypting all data with current biometric cipher...");
-                        encryptAllWithCurrentCipher(cachedData, dataSource, currentCipher);
-
-                        storageCipher = currentCipher;
-
+                        synchronized (MIGRATION_LOCK) {
+                            completeBiometricMigration(configSource, dataSource, factory, newCipher);
+                        }
                         Log.i(TAG, "Non-biometric→Biometric migration completed! Data now requires biometric authentication.");
                         callback.onSuccess(null);
                     } catch (Exception e) {
@@ -891,7 +1029,7 @@ public class FlutterSecureStorage {
                 @Override
                 public void onError(Exception e) {
                     Log.e(TAG, "Biometric authentication failed for migration", e);
-                    callback.onError(new Exception("Migration cancelled: Biometric authentication failed", e));
+                    callback.onError(e);
                 }
             });
         } catch (Exception e) {
@@ -1031,6 +1169,11 @@ public class FlutterSecureStorage {
                     Context.MODE_PRIVATE
             );
 
+            // Another call can replace these fields while a prompt is open.
+            boolean switchesBiometrics = isBiometricAlgorithm(storageCipherFactory.getSavedKeyAlgorithm())
+                    != isBiometricAlgorithm(storageCipherFactory.getCurrentKeyAlgorithm());
+            boolean resetOnError = config.shouldDeleteOnFailure();
+
             migrateData(configSource, dataPrefs, new SecurePreferencesCallback<>() {
                 @Override
                 public void onSuccess(Void unused) {
@@ -1042,8 +1185,14 @@ public class FlutterSecureStorage {
                 public void onError(Exception migrationError) {
                     Log.e(TAG, "Data migration failed: " + migrationError.getMessage(), migrationError);
 
+                    if (switchesBiometrics && !(migrationError instanceof UnreadableDataException)) {
+                        String reason = migrationError.getMessage() != null ? migrationError.getMessage() : migrationError.getClass().getSimpleName();
+                        callback.onError(new Exception(reason + " (No data was deleted. The next call tries again.)", migrationError));
+                        return;
+                    }
+
                     // Migration failed, check if we should delete
-                    if (config.shouldDeleteOnFailure()) {
+                    if (resetOnError) {
                         Log.w(TAG, "resetOnError is enabled. Deleting all data as fallback...");
                         deleteAllDataAndKeys(configSource, callback);
                     } else {
@@ -1115,6 +1264,8 @@ public class FlutterSecureStorage {
 
             Log.d(TAG, "Deleted wrapped keys from SharedPreferences");
 
+            // The backup is deleted too, so its status must not say "complete" any more.
+            MigrationBackup.deleteBackup(dataPrefs, keyPrefs, configSource, config, config.getSharedPreferencesKeyPrefix());
 
             // Update algorithm markers to current algorithm
             SharedPreferences.Editor editor = configSource.edit();
@@ -1594,191 +1745,6 @@ public class FlutterSecureStorage {
             Log.d(TAG, "Successfully processed " + (encryptedCount + espCount) + " items from _BACKUP keys (" +
                   encryptedCount + " encrypted, " + espCount + " ESP)");
             return decryptedCache;
-        }
-        private void migrateFromBiometricToNonBiometricWithBackup(NamespacedConfigSource configSource, SharedPreferences dataSource,
-                                                                   SecurePreferencesCallback<Void> callback) {
-            try {
-                SharedPreferences keyStorage = context.getSharedPreferences(
-                    "FlutterSecureKeyStorage", Context.MODE_PRIVATE);
-
-                // Step 0: Create backup BEFORE any destructive operations
-                String backupStatus = MigrationBackup.getBackupStatus(configSource, config);
-                if (!MigrationBackup.STATUS_COMPLETE.equals(backupStatus)) {
-                    Log.i(TAG, "Creating backup before biometric→non-biometric migration...");
-                    MigrationBackup.createBackup(
-                        dataSource,
-                        keyStorage,
-                        configSource,
-                        config,
-                        config.getSharedPreferencesKeyPrefix()
-                    );
-                    Log.i(TAG, "Backup created successfully");
-                }
-
-                // Step 1: Get OLD biometric cipher (requires authentication)
-                Log.d(TAG, "Step 1/7: Getting saved biometric cipher...");
-                KeyCipher savedKeyCipher = storageCipherFactory.getSavedKeyCipher(context);
-                Cipher oldKeyCipher = savedKeyCipher.getCipher(context);
-
-                if (oldKeyCipher == null) {
-                    throw new Exception("Failed to get saved biometric cipher");
-                }
-
-                Log.i(TAG, "Authenticating with OLD biometric cipher to decrypt data...");
-
-                // Authenticate with OLD cipher
-                authenticateUser(oldKeyCipher, new SecurePreferencesCallback<>() {
-                    @Override
-                    public void onSuccess(BiometricPrompt.AuthenticationResult unused) {
-                        try {
-                            // Step 2: Decrypt with OLD biometric cipher FROM BACKUP
-                            Log.d(TAG, "Step 2/7: Decrypting all data from _BACKUP with saved biometric cipher...");
-                            StorageCipher savedCipher = storageCipherFactory.getSavedStorageCipher(context, oldKeyCipher);
-                            Map<String, String> decryptedCache = decryptAllWithSavedCipherFromBackup(dataSource, null, savedCipher);
-
-                            // Step 3: Get NEW non-biometric cipher (no auth)
-                            Log.d(TAG, "Step 3/7: Initializing current non-biometric cipher...");
-                            StorageCipher currentCipher = storageCipherFactory.getCurrentStorageCipher(context, null);
-
-                            // Step 4: Encrypt all data with NEW cipher
-                            Log.d(TAG, "Step 4/7: Encrypting all data with current cipher...");
-                            encryptAllWithCurrentCipher(decryptedCache, dataSource, currentCipher);
-
-                            // Step 5: Delete backup - data successfully re-encrypted
-                            Log.d(TAG, "Step 5/7: Deleting backup after successful re-encryption...");
-                            MigrationBackup.deleteBackup(dataSource, keyStorage, configSource, config,
-                                                        config.getSharedPreferencesKeyPrefix());
-
-                            // Step 6: Update algorithm markers AFTER successful re-encryption
-                            Log.d(TAG, "Step 6/7: Updating algorithm markers to current...");
-                            updateAlgorithmMarkers(configSource);
-
-                            // Step 7: Delete OLD biometric AES key from Android KeyStore
-                            Log.d(TAG, "Step 7/7: Deleting old biometric AES key from Android KeyStore...");
-                            if (storageCipherFactory.changedKeyAlgorithm() && canSafelyDeleteOldKey()) {
-                                try {
-                                    KeyCipher oldKeyCipher = storageCipherFactory.getSavedKeyCipher(context);
-                                    oldKeyCipher.deleteKey();
-                                    savedCipher.deleteKey(context);
-                                    Log.d(TAG, "Old key deleted from KeyStore");
-                                } catch (Exception deleteError) {
-                                    Log.w(TAG, "Failed to delete old key from KeyStore (may not exist)", deleteError);
-                                }
-                            }
-
-                            storageCipher = currentCipher;
-
-                            Log.i(TAG, "Biometric→Non-biometric migration WITH BACKUP completed! Data no longer requires biometric authentication.");
-                            callback.onSuccess(null);
-                        } catch (Exception e) {
-                            Log.e(TAG, "Failed to complete migration after authentication", e);
-                            callback.onError(e);
-                        }
-                    }
-
-                    @Override
-                    public void onError(Exception e) {
-                        Log.e(TAG, "Biometric authentication failed for migration", e);
-                        callback.onError(new Exception("Migration cancelled: Biometric authentication failed", e));
-                    }
-                });
-            } catch (Exception e) {
-                Log.e(TAG, "Failed to initialize biometric migration with backup", e);
-                callback.onError(e);
-            }
-        }
-        private void migrateFromNonBiometricToBiometricWithBackup(NamespacedConfigSource configSource, SharedPreferences dataSource,
-                                                                   SecurePreferencesCallback<Void> callback) {
-            try {
-                SharedPreferences keyStorage = context.getSharedPreferences(
-                    "FlutterSecureKeyStorage", Context.MODE_PRIVATE);
-
-                // Step 0: Create backup BEFORE any destructive operations
-                String backupStatus = MigrationBackup.getBackupStatus(configSource, config);
-                if (!MigrationBackup.STATUS_COMPLETE.equals(backupStatus)) {
-                    Log.i(TAG, "Creating backup before non-biometric→biometric migration...");
-                    MigrationBackup.createBackup(
-                        dataSource,
-                        keyStorage,
-                        configSource,
-                        config,
-                        config.getSharedPreferencesKeyPrefix()
-                    );
-                    Log.i(TAG, "Backup created successfully");
-                }
-
-                // Step 1: Decrypt with OLD non-biometric cipher FROM BACKUP (no auth)
-                Log.d(TAG, "Step 1/7: Decrypting all data from _BACKUP with saved non-biometric cipher...");
-                StorageCipher savedCipher = storageCipherFactory.getSavedStorageCipher(context, null);
-                Map<String, String> decryptedCache = decryptAllWithSavedCipherFromBackup(dataSource, null, savedCipher);
-
-                // Step 2: Get NEW biometric cipher (requires authentication)
-                Log.d(TAG, "Step 2/7: Getting current biometric cipher...");
-                KeyCipher currentKeyCipher = storageCipherFactory.getCurrentKeyCipher(context);
-                Cipher newCipher = currentKeyCipher.getCipher(context);
-
-                if (newCipher == null) {
-                    throw new Exception("Failed to get current biometric cipher");
-                }
-
-                Log.i(TAG, "Authenticating with NEW biometric cipher to encrypt data...");
-
-                // Authenticate with NEW cipher
-                final Map<String, String> cachedData = decryptedCache; // Make final for lambda
-                authenticateUser(newCipher, new SecurePreferencesCallback<>() {
-                    @Override
-                    public void onSuccess(BiometricPrompt.AuthenticationResult unused) {
-                        try {
-                            // Step 3: Initialize current biometric cipher
-                            Log.d(TAG, "Step 3/7: Initializing current biometric cipher...");
-                            StorageCipher currentCipher = storageCipherFactory.getCurrentStorageCipher(context, newCipher);
-
-                            // Step 4: Encrypt all data with NEW biometric cipher
-                            Log.d(TAG, "Step 4/7: Encrypting all data with current biometric cipher...");
-                            encryptAllWithCurrentCipher(cachedData, dataSource, currentCipher);
-
-                            // Step 5: Delete backup - data successfully re-encrypted
-                            Log.d(TAG, "Step 5/7: Deleting backup after successful re-encryption...");
-                            MigrationBackup.deleteBackup(dataSource, keyStorage, configSource, config,
-                                                        config.getSharedPreferencesKeyPrefix());
-
-                            // Step 6: Update algorithm markers AFTER successful re-encryption
-                            Log.d(TAG, "Step 6/7: Updating algorithm markers to current...");
-                            updateAlgorithmMarkers(configSource);
-
-                            // Step 7: Delete OLD RSA key from Android KeyStore
-                            Log.d(TAG, "Step 7/7: Deleting old RSA key from Android KeyStore...");
-                            if (storageCipherFactory.changedKeyAlgorithm() && canSafelyDeleteOldKey()) {
-                                try {
-                                    KeyCipher oldKeyCipher = storageCipherFactory.getSavedKeyCipher(context);
-                                    oldKeyCipher.deleteKey();
-                                    savedCipher.deleteKey(context);
-                                    Log.d(TAG, "Old key deleted from KeyStore");
-                                } catch (Exception deleteError) {
-                                    Log.w(TAG, "Failed to delete old key from KeyStore (may not exist)", deleteError);
-                                }
-                            }
-
-                            storageCipher = currentCipher;
-
-                            Log.i(TAG, "Non-biometric→Biometric migration WITH BACKUP completed! Data now requires biometric authentication.");
-                            callback.onSuccess(null);
-                        } catch (Exception e) {
-                            Log.e(TAG, "Failed to complete migration after authentication", e);
-                            callback.onError(e);
-                        }
-                    }
-
-                    @Override
-                    public void onError(Exception e) {
-                        Log.e(TAG, "Biometric authentication failed for migration", e);
-                        callback.onError(new Exception("Migration cancelled: Biometric authentication failed", e));
-                    }
-                });
-            } catch (Exception e) {
-                Log.e(TAG, "Failed to initialize biometric migration with backup", e);
-                callback.onError(e);
-            }
         }
         private void migrateBiometricToBiometricWithBackup(NamespacedConfigSource configSource, SharedPreferences dataSource,
                                                             SecurePreferencesCallback<Void> callback) {

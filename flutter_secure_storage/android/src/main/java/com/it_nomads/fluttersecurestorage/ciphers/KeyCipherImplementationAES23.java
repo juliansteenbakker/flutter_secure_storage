@@ -18,7 +18,9 @@ import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.Key;
 import java.security.KeyStore;
+import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
+import java.security.UnrecoverableKeyException;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -30,7 +32,7 @@ class KeyCipherImplementationAES23 implements KeyCipher {
 
     private static final String TAG = "AESCipher23";
     private static final String KEYSTORE_PROVIDER_ANDROID = "AndroidKeyStore";
-    private static final String SHARED_PREFERENCES_KEY = "KeyStoreIV1";
+    static final String SHARED_PREFERENCES_KEY = "KeyStoreIV1";
     private static final int IV_SIZE = 16;
     private static final int KEY_SIZE = 256;
     protected final String keyAlias;
@@ -41,7 +43,7 @@ class KeyCipherImplementationAES23 implements KeyCipher {
     public KeyCipherImplementationAES23(Context context, FlutterSecureStorageConfig config) throws Exception {
         this.context = context;
         this.config = config;
-        keyAlias = createKeyAlias(context);
+        keyAlias = createKeyAlias(context, config);
         ensureSymmetricKeyAtAlias();
     }
 
@@ -73,15 +75,44 @@ class KeyCipherImplementationAES23 implements KeyCipher {
         throw new UnsupportedOperationException("AES symmetric keys in AndroidKeyStore cannot unwrap other keys");
     }
 
-    protected String createKeyAlias(Context context) {
+    private static String createKeyAlias(Context context, FlutterSecureStorageConfig config) {
         return context.getPackageName() + ".FlutterSecureStoragePluginKey" + config.getKeyAliasSuffix();
+    }
+
+    /**
+     * Whether the key is lost, for example because the screen lock was removed. Android 12 and newer
+     * delete the key then. Android 10 and 11 keep it, but can't load it: getCause() of the error isn't
+     * null until there is a new screen lock, and null after that. Other errors have a cause too and can
+     * be temporary, so an error with a cause only counts while there is no screen lock.
+     */
+    static boolean isKeyLost(Context context, FlutterSecureStorageConfig config) throws Exception {
+        KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER_ANDROID);
+        ks.load(null);
+        try {
+            return ks.getKey(createKeyAlias(context, config), null) == null;
+        } catch (UnrecoverableKeyException e) {
+            return Build.VERSION.SDK_INT <= Build.VERSION_CODES.R && (e.getCause() == null || !isDeviceSecure(context));
+        }
     }
 
     @Override
     public void deleteKey() throws Exception {
+        deleteKey(context, config);
+    }
+
+    /** Doesn't create a KeyCipher first, because that fails for a key that can't be loaded any more. */
+    static void deleteKey(Context context, FlutterSecureStorageConfig config) throws Exception {
         KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER_ANDROID);
         ks.load(null);
-        ks.deleteEntry(keyAlias);
+        String alias = createKeyAlias(context, config);
+        try {
+            ks.deleteEntry(alias);
+        } catch (KeyStoreException e) {
+            // Android 10 and 11 delete a key that can't be loaded, but report an error.
+            if (ks.containsAlias(alias)) {
+                throw e;
+            }
+        }
 
         SharedPreferences preferences = context.getSharedPreferences(config.getEffectiveKeyStoragePrefsName(), Context.MODE_PRIVATE);
         preferences.edit().remove(SHARED_PREFERENCES_KEY).apply();
@@ -134,7 +165,7 @@ class KeyCipherImplementationAES23 implements KeyCipher {
      * Checks if device has PIN/biometric security enabled.
      * This is used to determine if we should require user authentication for the key.
      */
-    protected boolean isDeviceSecure() {
+    private static boolean isDeviceSecure(Context context) {
         android.app.KeyguardManager keyguardManager =
             (android.app.KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
         return keyguardManager != null && keyguardManager.isDeviceSecure();
@@ -145,7 +176,7 @@ class KeyCipherImplementationAES23 implements KeyCipher {
                 KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER_ANDROID);
 
         // Check if device has security (PIN/biometric) configured
-        boolean deviceHasSecurity = isDeviceSecure();
+        boolean deviceHasSecurity = isDeviceSecure(context);
         boolean enforceBiometrics = config.getEnforceBiometrics();
 
         // ENFORCEMENT MODE: Fail if enforcement enabled but no device security

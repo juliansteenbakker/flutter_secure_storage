@@ -168,6 +168,7 @@ For advanced users, all combinations below are supported using the `AndroidOptio
 - **`enforceBiometrics` parameter** (default: `false`):
     - `false`: Gracefully degrades if biometrics unavailable
     - `true`: Strictly requires device security (PIN/pattern/biometric), throws exception if unavailable
+- **Switching existing data to or from biometric storage** asks for authentication first. If the switch fails, the call throws and the data is kept. `resetOnError` only erases it if one of the values can't be decrypted. To give up the data and start again, make one call with the same options, but with `resetOnError: true` and `migrateOnAlgorithmChange: false`.
 
 #### Migration with Backup Protection
 
@@ -183,7 +184,7 @@ final storage = FlutterSecureStorage(
 
 **How it works:**
 
-1. **Before migration:** Creates backup copies of encrypted data with `_BACKUP` suffix
+1. **Before migration:** Creates backup copies of encrypted data with `_BACKUP` suffix (not when switching to or from biometric storage, see below)
 2. **During migration:** Tracks progress per-key using `_MIGRATED` markers
 3. **After migration:** Automatically cleans up backup and progress markers
 4. **On crash:** Resumes from last checkpoint without data loss
@@ -208,21 +209,13 @@ final storage = FlutterSecureStorage(
     storageCipherAlgorithm: StorageCipherAlgorithm.AES_GCM_NoPadding,
   ),
 );
-
-// Migrating to biometric storage with backup
-final storage = FlutterSecureStorage(
-  aOptions: AndroidOptions.biometric(
-    migrateWithBackup: true,
-    enforceBiometrics: false,
-  ),
-);
 ```
 
 **Technical details:**
 - Backup data stored alongside original data in SharedPreferences
 - Per-key progress tracking prevents re-processing already-migrated keys
 - Idempotent: safe to run multiple times
-- Supports all migration paths (non-biometric ↔ biometric, algorithm changes)
+- Switching between non-biometric and biometric storage makes no backup copies: all values are replaced in one step, after the authentication. Copies left over from an earlier version are still used
 - Automatic cleanup after successful migration
 
 ### iOS
