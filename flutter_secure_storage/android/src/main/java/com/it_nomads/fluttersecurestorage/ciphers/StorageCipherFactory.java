@@ -3,9 +3,13 @@ package com.it_nomads.fluttersecurestorage.ciphers;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import android.util.Base64;
 
 import com.it_nomads.fluttersecurestorage.FlutterSecureStorageConfig;
 import com.it_nomads.fluttersecurestorage.NamespacedConfigSource;
+
+import java.util.Arrays;
 
 import javax.crypto.Cipher;
 
@@ -48,7 +52,10 @@ public class StorageCipherFactory {
         if (savedKeyCipherAlgorithm == null || savedStorageCipherAlgorithm == null) {
             // Don't write algorithm markers during migrateWithBackup
             // (the migration flow writes them at step 7 after success).
-            if (!config.shouldMigrateWithBackup()) {
+            // The same goes for any other migration: until it is done, the values still use
+            // the defaults above.
+            boolean migrationPending = requiresReEncryption() && config.shouldMigrateOnAlgorithmChange();
+            if (!config.shouldMigrateWithBackup() && !migrationPending) {
                 final SharedPreferences.Editor source = configSource.edit();
                 storeCurrentAlgorithms(source);
                 source.apply();
@@ -107,6 +114,58 @@ public class StorageCipherFactory {
 
     public KeyCipher getCurrentKeyCipher(Context context) throws Exception {
         return currentKeyAlgorithm.keyCipher.apply(context, config);
+    }
+
+    /**
+     * Gets the cipher of the current biometric key for a migration to it. A key that protects no
+     * app key is replaced, because an earlier attempt may have created it with another
+     * biometricType. So is a key that is lost, for example because of a new fingerprint.
+     */
+    public Cipher getCurrentCipherForMigration(Context context) throws Exception {
+        SharedPreferences keys = context.getSharedPreferences(config.getEffectiveKeyStoragePrefsName(), Context.MODE_PRIVATE);
+        if (!StorageCipherImplementationAES23.hasApplicationKey(keys) || KeyCipherImplementationAES23.isKeyLost(context, config)) {
+            deleteCurrentKeyAndAppKey(context);
+        }
+        try {
+            return getCurrentKeyCipher(context).getCipher(context);
+        } catch (KeyPermanentlyInvalidatedException e) {
+            deleteCurrentKeyAndAppKey(context);
+            return getCurrentKeyCipher(context).getCipher(context);
+        }
+    }
+
+    /** Whether the saved biometric key is gone or can't be loaded any more. Creating its KeyCipher would make a new key, or fail. */
+    public boolean isSavedBiometricKeyLost(Context context) throws Exception {
+        return KeyCipherImplementationAES23.isKeyLost(context, config);
+    }
+
+    /** Whether the biometric key is still the one this cipher was created for. */
+    public boolean isUpToDate(Context context, Cipher biometricCipher) {
+        String iv = context.getSharedPreferences(config.getEffectiveKeyStoragePrefsName(), Context.MODE_PRIVATE)
+                .getString(KeyCipherImplementationAES23.SHARED_PREFERENCES_KEY, null);
+        return iv != null && Arrays.equals(Base64.decode(iv, Base64.DEFAULT), biometricCipher.getIV());
+    }
+
+    /** Deletes the current key and the app key it protects. */
+    public void deleteCurrentKeyAndAppKey(Context context) throws Exception {
+        deleteKey(context, currentKeyAlgorithm);
+    }
+
+    /** Deletes the saved key and the app key it protects. */
+    public void deleteSavedKeyAndAppKey(Context context) throws Exception {
+        deleteKey(context, savedKeyAlgorithm);
+    }
+
+    private void deleteKey(Context context, KeyCipherAlgorithm algorithm) throws Exception {
+        boolean biometric = algorithm == KeyCipherAlgorithm.AES_GCM_NoPadding;
+        context.getSharedPreferences(config.getEffectiveKeyStoragePrefsName(), Context.MODE_PRIVATE).edit()
+                .remove(biometric ? StorageCipherImplementationAES23.APP_KEY_PREF : StorageCipherImplementationGCM.WRAPPED_KEY_PREF)
+                .commit();
+        if (biometric) {
+            KeyCipherImplementationAES23.deleteKey(context, config);
+        } else {
+            algorithm.keyCipher.apply(context, config).deleteKey();
+        }
     }
 
     public KeyCipher getSavedKeyCipher(Context context) throws Exception {

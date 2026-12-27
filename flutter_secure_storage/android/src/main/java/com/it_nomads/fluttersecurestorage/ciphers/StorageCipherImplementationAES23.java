@@ -57,7 +57,13 @@ public class StorageCipherImplementationAES23 implements StorageCipher {
 
         SharedPreferences.Editor editor = preferences.edit();
         editor.putString(KEYSTORE_IV_NAME, Base64.encodeToString(newEncryptedAppKey, Base64.DEFAULT));
-        editor.apply();
+        // commit(), because a migration commits the values right after this. With apply() the key
+        // can reach the disk later than the values, and be lost if the app is killed in that moment.
+        if (!editor.commit()) {
+            // A failed commit() still changes the value in memory.
+            editor.remove(KEYSTORE_IV_NAME).apply();
+            throw new Exception("Failed to save the application key");
+        }
 
         return secretKey;
     }

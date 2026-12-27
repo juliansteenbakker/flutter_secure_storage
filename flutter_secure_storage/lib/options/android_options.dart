@@ -111,13 +111,20 @@ class AndroidOptions extends Options {
   /// fatal errors regarding an unknown key however keep in mind that it will
   /// PERMANENTLY erase the data when an error occurs.
   ///
+  /// Switching existing data to or from biometrics is an exception. If that
+  /// fails, for example because the prompt was dismissed, the call throws, the
+  /// data is kept, and the next call tries again. The data is only erased if
+  /// one of its values can't be decrypted, or if migrateOnAlgorithmChange is
+  /// false. To give up the data and start again, make one call with the same
+  /// options, but with resetOnError: true and migrateOnAlgorithmChange: false.
+  ///
   /// Defaults to true.
   final bool _resetOnError;
 
   /// When the encryption algorithm changes, automatically migrate existing data
   /// to the new algorithm. This preserves data across algorithm upgrades.
-  /// If false, data will be lost when algorithm changes unless resetOnError
-  /// is true.
+  /// If false, a change of the algorithm erases all data if resetOnError is
+  /// true. Otherwise every call throws.
   ///
   /// Defaults to true.
   final bool _migrateOnAlgorithmChange;
@@ -126,6 +133,10 @@ class AndroidOptions extends Options {
   /// Creates backup copies of encrypted data before migration starts.
   /// If migration fails or crashes, data can be recovered from backup.
   /// Works in conjunction with migrateOnAlgorithmChange.
+  ///
+  /// Switching to or from biometrics is an exception. It doesn't create a
+  /// backup, but replaces all values in one step, after the authentication. A
+  /// backup left over from an earlier version is still used.
   ///
   /// Defaults to false.
   final bool _migrateWithBackup;
